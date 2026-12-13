@@ -1,10 +1,13 @@
 python-dotenv==1.2.2
-streamlit==1.58.0
+streamlit==1.68.0
+pillow==13.0.0
 langchain-chroma==1.1.0
 langchain-core==1.4.0
 langchain-google-genai==4.2.4
 langchain-text-splitters==1.1.2
 chromadb==1.5.9
+# Avoid CVE-2026-111186 in 3.12.0 and 3.13.0 until a patched release is available.
+orjson==3.11.9
 PyMuPDF==1.24.10
 python-docx==1.1.2
 EbookLib==0.18
