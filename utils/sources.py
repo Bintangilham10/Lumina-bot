@@ -33,6 +33,14 @@ def normalize_source_snippet(text: str, max_length: int) -> str:
     return snippet
 
 
+def label_sources(documents: list[Document], filename: str) -> list[Document]:
+    """Label citations for this request without mutating the shared documents."""
+    return [
+        document.model_copy(update={"metadata": {**document.metadata, "filename": filename}})
+        for document in documents
+    ]
+
+
 def source_metadata(document: Document) -> tuple[str, str, str]:
     """Return stable source metadata from a retrieved document."""
     metadata = document.metadata or {}
