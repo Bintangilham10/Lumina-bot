@@ -12,7 +12,14 @@ from pathlib import Path
 
 import streamlit as st
 
-from core.chatbot import create_qa_chain, resolve_chat_model, stream_question
+from core.chatbot import (
+    MAX_QUESTION_LENGTH,
+    create_qa_chain,
+    normalize_question,
+    resolve_chat_model,
+    stream_question,
+    supports_temperature,
+)
 from core.embedder import create_vector_store, resolve_embedding_model
 from core.loader import load_document
 from core.splitter import DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE, split_documents
@@ -27,6 +34,7 @@ from utils.helpers import (
     DEFAULT_MAX_CHUNKS,
     DEFAULT_MAX_FILE_SIZE_MB,
     DEFAULT_MAX_PAGES,
+    DocumentLimitError,
     document_collection_name,
     load_environment,
     validate_document_limits,
@@ -46,6 +54,7 @@ from utils.security import (
     RATE_LIMIT_WINDOW_SECONDS,
     active_rate_limit_timestamps,
     check_global_auth_rate_limit,
+    check_global_index_rate_limit,
     check_global_rate_limit,
     check_rate_limit,
     configured_model_options,
@@ -53,7 +62,12 @@ from utils.security import (
     int_from_env,
     verify_password,
 )
-from utils.sources import build_source_references, format_source_lines, normalize_source_snippet
+from utils.sources import (
+    build_source_references,
+    format_source_lines,
+    label_sources,
+    normalize_source_snippet,
+)
 
 
 APP_TITLE = "Lumina Doc — Chatbot Dokumen Cerdas"
@@ -91,21 +105,13 @@ class AppSettings:
     max_pages: int
     max_chunks: int
 
-    def cache_key(self) -> str:
-        return "|".join(
-            [
-                str(self.chunk_size),
-                str(self.chunk_overlap),
-                str(self.retrieval_k),
-                f"{self.min_relevance_score:g}",
-                self.chat_model,
-                self.embedding_model,
-                f"{self.temperature:g}",
-                str(self.max_file_size_mb),
-                str(self.max_pages),
-                str(self.max_chunks),
-            ]
-        )
+    def answer_settings(self) -> dict:
+        return {
+            "retrieval_k": self.retrieval_k,
+            "min_relevance_score": self.min_relevance_score,
+            "chat_model": self.chat_model,
+            "temperature": self.temperature,
+        }
 
 
 def configure_page() -> None:
@@ -475,6 +481,8 @@ def user_safe_error_message(operation: str) -> str:
 
 def classify_user_error(exc: Exception, operation: str) -> str:
     """Return safe, user-friendly error guidance without leaking sensitive tracebacks."""
+    if isinstance(exc, DocumentLimitError):
+        return str(exc)
     msg = str(exc).lower()
     if any(k in msg for k in ["api_key", "invalid api key", "unauthorized", "401"]):
         return "Kunci API Google Gemini tidak valid atau belum diatur. Periksa konfigurasi GOOGLE_API_KEY."
@@ -497,6 +505,7 @@ def initialize_state() -> None:
         "processed_file_id": None,
         "auth_attempt_timestamps": [],
         "question_timestamps": [],
+        "index_timestamps": [],
         "uploader_key": 0,
     }
     for key, value in defaults.items():
@@ -525,38 +534,66 @@ def uploaded_file_hash(uploaded_file) -> str:
 def document_embedding_cache_key(
     file_hash: str,
     settings: AppSettings,
-) -> tuple[str, int, int, str]:
-    """Return the inputs that determine document embeddings."""
-    return (
+    file_type: str = "",
+) -> tuple[str, str]:
+    """Share only equivalent parsed content, independently of the upload name."""
+    name = document_collection_name(
+        "uploaded",
         file_hash,
         settings.chunk_size,
         settings.chunk_overlap,
         settings.embedding_model,
+        file_type=file_type,
     )
+    return name, settings.embedding_model
 
 
 @st.cache_resource(show_spinner=False, max_entries=10)
-def get_cached_vector_store(
-    file_hash: str,
-    chunk_size: int,
-    chunk_overlap: int,
-    embedding_model: str,
-    _chunks: tuple,
-):
-    """Create or reuse a process-local vector store for identical embeddings."""
-    collection_name = document_collection_name(
-        "uploaded",
-        file_hash,
-        chunk_size,
-        chunk_overlap,
-        embedding_model or None,
-    )
+def get_cached_vector_store(collection_name: str, embedding_model: str, _chunks: tuple):
+    """Keep user-specific names and paths out of the shared collection."""
+    chunks = []
+    for chunk in _chunks:
+        metadata = chunk.metadata.copy()
+        metadata.pop("filename", None)
+        metadata.pop("source", None)
+        chunks.append(chunk.model_copy(update={"metadata": metadata}))
     return create_vector_store(
-        list(_chunks),
+        chunks,
         collection_name=collection_name,
         persist_directory=None,
         embedding_model=embedding_model or None,
     )
+
+
+def configure_chat(vector_store, settings: AppSettings) -> None:
+    st.session_state.qa_chain = create_qa_chain(
+        vector_store,
+        k=settings.retrieval_k,
+        model=settings.chat_model or None,
+        temperature=settings.temperature,
+        min_relevance_score=settings.min_relevance_score or None,
+    )
+    st.session_state.document_meta.update(settings.answer_settings())
+
+
+def reserve_index_slot() -> None:
+    """Charge new indexing attempts, never chat reruns or retrieval-only changes."""
+    now = time.time()
+    allowed, timestamps, retry = check_rate_limit(
+        st.session_state.index_timestamps, now, int_from_env("LUMINA_MAX_INDEXES_PER_MINUTE", 5)
+    )
+    if allowed:
+        allowed, retry = check_global_index_rate_limit(
+            now, int_from_env("LUMINA_MAX_GLOBAL_INDEXES_PER_MINUTE", 30)
+        )
+    if not allowed:
+        audit_event("index_rate_limited", retry_after_seconds=retry)
+        raise DocumentLimitError(f"Terlalu banyak pemrosesan dokumen. Coba lagi dalam {retry} detik.")
+    st.session_state.index_timestamps = timestamps
+
+
+def _web_limit(selected: int, maximum: int) -> int:
+    return min(selected, maximum) if selected > 0 else maximum
 
 
 def render_processing_step(status, progress, step_index: int) -> None:
@@ -571,12 +608,21 @@ def process_uploaded_document(uploaded_file, settings: AppSettings) -> None:
     file_size = int(
         file_size_attr if file_size_attr is not None else len(uploaded_file.getbuffer())
     )
-    validate_file_size(file_size, settings.max_file_size_mb)
-    file_hash = uploaded_file_hash(uploaded_file)
-    file_id = f"{uploaded_file.name}-{file_size}-{file_hash}-{settings.cache_key()}"
+    validate_file_size(file_size, _web_limit(settings.max_file_size_mb, DEFAULT_MAX_FILE_SIZE_MB))
+    max_pages = _web_limit(settings.max_pages, DEFAULT_MAX_PAGES)
+    max_chunks = _web_limit(settings.max_chunks, DEFAULT_MAX_CHUNKS)
+    key = document_embedding_cache_key(
+        uploaded_file_hash(uploaded_file), settings, Path(uploaded_file.name).suffix
+    )
+    file_id = (uploaded_file.name, key)
     if st.session_state.processed_file_id == file_id:
+        meta = st.session_state.document_meta
+        validate_document_limits(meta["total_pages"], meta["total_chunks"], max_pages, max_chunks)
+        if any(meta.get(k) != v for k, v in settings.answer_settings().items()):
+            configure_chat(st.session_state.qa_chain.vector_store, settings)
         return
 
+    reserve_index_slot()
     temp_path: Path | None = None
     with st.status("Memproses dokumen...", expanded=True) as status:
         progress = st.progress(0, text="Menyiapkan dokumen...")
@@ -585,35 +631,20 @@ def process_uploaded_document(uploaded_file, settings: AppSettings) -> None:
             temp_path = save_uploaded_file(uploaded_file)
 
             render_processing_step(status, progress, 1)
-            loaded = load_document(temp_path)
+            loaded = load_document(temp_path, max_pages=max_pages)
 
             render_processing_step(status, progress, 2)
             chunks = split_documents(
                 loaded.documents,
                 chunk_size=settings.chunk_size,
                 chunk_overlap=settings.chunk_overlap,
+                max_chunks=max_chunks,
             )
             chunk_stats = document_text_stats(chunks)
-            validate_document_limits(
-                total_pages=loaded.total_pages,
-                total_chunks=len(chunks),
-                max_pages=settings.max_pages,
-                max_chunks=settings.max_chunks,
-            )
             render_processing_step(status, progress, 3)
-            vector_store = get_cached_vector_store(
-                *document_embedding_cache_key(file_hash, settings),
-                tuple(chunks),
-            )
+            vector_store = get_cached_vector_store(*key, tuple(chunks))
 
             render_processing_step(status, progress, 4)
-            st.session_state.qa_chain = create_qa_chain(
-                vector_store,
-                k=settings.retrieval_k,
-                model=settings.chat_model or None,
-                temperature=settings.temperature,
-                min_relevance_score=settings.min_relevance_score or None,
-            )
             st.session_state.document_meta = {
                 "filename": uploaded_file.name,
                 "file_type": loaded.file_type,
@@ -621,11 +652,9 @@ def process_uploaded_document(uploaded_file, settings: AppSettings) -> None:
                 "total_chunks": len(chunks),
                 "chunk_size": settings.chunk_size,
                 "chunk_overlap": settings.chunk_overlap,
-                "retrieval_k": settings.retrieval_k,
-                "min_relevance_score": settings.min_relevance_score,
-                "chat_model": settings.chat_model,
                 "embedding_model": settings.embedding_model,
             }
+            configure_chat(vector_store, settings)
             audit_event(
                 "document_processed",
                 **audit_filename_fields(uploaded_file.name),
@@ -691,15 +720,6 @@ def render_settings_controls() -> AppSettings:
                 step=1,
             )
         )
-        temperature = float(
-            st.slider(
-                "Temperature",
-                min_value=0.0,
-                max_value=1.0,
-                value=DEFAULT_TEMPERATURE,
-                step=0.05,
-            )
-        )
         min_relevance_score = float(
             st.slider(
                 "Minimum relevansi",
@@ -724,6 +744,16 @@ def render_settings_controls() -> AppSettings:
             options=chat_options,
             index=chat_index,
         ).strip()
+        adjustable = supports_temperature(chat_model)
+        temperature = st.slider(
+            "Temperature",
+            min_value=0.0,
+            max_value=1.0,
+            value=DEFAULT_TEMPERATURE,
+            step=0.05,
+            disabled=not adjustable,
+            help=None if adjustable else "Model ini mengatur temperature secara otomatis.",
+        )
         embedding_model_default = resolve_embedding_model()
         embed_options = configured_model_options(
             ALLOWED_EMBEDDING_MODELS_ENV_VAR,
@@ -742,8 +772,8 @@ def render_settings_controls() -> AppSettings:
         max_file_size_mb = int(
             st.number_input(
                 "Batas file (MB)",
-                min_value=0,
-                max_value=500,
+                min_value=1,
+                max_value=DEFAULT_MAX_FILE_SIZE_MB,
                 value=DEFAULT_MAX_FILE_SIZE_MB,
                 step=5,
             )
@@ -751,8 +781,8 @@ def render_settings_controls() -> AppSettings:
         max_pages = int(
             st.number_input(
                 "Batas halaman/bagian",
-                min_value=0,
-                max_value=5000,
+                min_value=1,
+                max_value=DEFAULT_MAX_PAGES,
                 value=DEFAULT_MAX_PAGES,
                 step=50,
             )
@@ -760,8 +790,8 @@ def render_settings_controls() -> AppSettings:
         max_chunks = int(
             st.number_input(
                 "Batas chunk",
-                min_value=0,
-                max_value=10000,
+                min_value=1,
+                max_value=DEFAULT_MAX_CHUNKS,
                 value=DEFAULT_MAX_CHUNKS,
                 step=100,
             )
@@ -792,14 +822,14 @@ def authenticate_session() -> bool:
     )
     now = time.time()
     if st.session_state.authenticated:
-        if session_lifetime_minutes > 0:
-            elapsed = now - st.session_state.get("auth_timestamp", now)
-            if elapsed > session_lifetime_minutes * 60:
-                st.session_state.authenticated = False
-                st.session_state.messages = []
-                st.warning("Sesi telah kedaluwarsa karena batas waktu keamanan. Silakan masuk kembali.")
-                return False
-        return True
+        elapsed = now - st.session_state.get("auth_timestamp", now)
+        if session_lifetime_minutes <= 0 or elapsed < session_lifetime_minutes * 60:
+            return True
+        st.session_state.authenticated = False
+        st.session_state.auth_timestamp = 0.0
+        reset_document_state()
+        st.session_state.uploader_key += 1
+        st.warning("Sesi telah kedaluwarsa. Silakan masuk kembali dan unggah ulang dokumen.")
 
     st.markdown(
         """
@@ -809,13 +839,13 @@ def authenticate_session() -> bool:
         </div>
         <div class="lumina-auth-kicker">Restricted workspace / access required</div>
         <h1 class="lumina-auth-title">Buka ruang<br>kerjamu.</h1>
-        <p class="lumina-auth-copy">Masukkan access code untuk melanjutkan ke dokumen dan percakapan yang tersimpan di sesi ini.</p>
+        <p class="lumina-auth-copy">Masukkan kode akses untuk mulai membaca dokumen.</p>
         """,
         unsafe_allow_html=True,
     )
     with st.form("lumina_auth_form", border=False):
         password = st.text_input("Access code", type="password")
-        submitted = st.form_submit_button("Buka ruang kerja", use_container_width=True)
+        submitted = st.form_submit_button("Buka ruang kerja", width="stretch")
     if submitted:
         now = time.time()
         allowed, timestamps, retry_after = evaluate_auth_attempt_limit(
@@ -982,6 +1012,10 @@ def render_sidebar() -> None:
         )
         settings = render_settings_controls()
         st.markdown('<div class="lumina-sidebar-kicker">03 / Add source</div>', unsafe_allow_html=True)
+        st.caption(
+            "Saat membuat indeks, semua potongan teks dikirim ke Google untuk membuat embedding. "
+            "Saat menjawab, Gemini menerima pertanyaan, riwayat terbaru, dan kutipan yang relevan."
+        )
         uploaded_file = st.file_uploader(
             "Tambah dokumen",
             type=["pdf", "docx", "epub", "txt", "md"],
@@ -1000,6 +1034,8 @@ def render_sidebar() -> None:
                 reset_document_state()
                 st.session_state.uploader_key = st.session_state.get("uploader_key", 0) + 1
                 st.error(classify_user_error(exc, "document_processing"))
+        elif st.session_state.document_meta is not None:
+            reset_document_state()
 
         meta = st.session_state.document_meta
         if meta:
@@ -1034,26 +1070,30 @@ def render_sidebar() -> None:
                 unsafe_allow_html=True,
             )
 
-            if st.button("Tutup dokumen aktif", use_container_width=True):
+            if st.button("Tutup dokumen aktif", width="stretch"):
                 reset_document_state()
                 st.session_state.uploader_key = st.session_state.get("uploader_key", 0) + 1
                 st.rerun()
 
-        if st.button("Bersihkan percakapan", use_container_width=True):
+        if st.button("Bersihkan percakapan", width="stretch"):
             st.session_state.messages = []
             st.rerun()
 
-        if st.session_state.messages:
-            doc_name = meta.get("filename", "dokumen") if meta else "dokumen"
-            clean_export_name = re.sub(r'[\\/*?:"<>|]', "-", doc_name).strip("-") or "dokumen"
-            chat_export = export_chat_markdown(st.session_state.messages, doc_name)
-            st.download_button(
-                label="Unduh percakapan (.md)",
-                data=chat_export,
-                file_name=f"lumina-chat-{clean_export_name}.md",
-                mime="text/markdown",
-                use_container_width=True,
-            )
+
+def render_chat_download() -> None:
+    """Build the export after this run's answer has been saved."""
+    if not st.session_state.messages:
+        return
+    doc_name = st.session_state.document_meta["filename"]
+    clean_export_name = re.sub(r'[\\/*?:"<>|]', "-", doc_name).strip("-") or "dokumen"
+    st.sidebar.download_button(
+        label="Unduh percakapan (.md)",
+        data=export_chat_markdown(st.session_state.messages, doc_name),
+        file_name=f"lumina-chat-{clean_export_name}.md",
+        mime="text/markdown",
+        on_click="ignore",
+        width="stretch",
+    )
 
 
 def render_main_header(meta: dict | None = None) -> None:
@@ -1108,7 +1148,7 @@ def render_chat() -> None:
                     <div class="lumina-empty-number">01</div>
                 </div>
                 <div class="lumina-empty-body">
-                    <p>Pilih berkas dokumen (PDF, DOCX, EPUB, TXT, atau MD) dari panel kiri. Lumina akan mengindeks isinya secara lokal sebelum mengirim konteks yang relevan ke model.</p>
+                    <p>Pilih berkas dokumen (PDF, DOCX, EPUB, TXT, atau MD) dari panel kiri. Google membuat embedding dari potongan teks dokumen. Lumina menyimpan indeks pencarian secara lokal.</p>
                     <div class="lumina-feature-grid">
                         <div class="lumina-feature"><div class="lumina-feature-index">A / 01</div><strong>Context-first</strong><span>Jawaban fokus pada isi dokumen aktif.</span></div>
                         <div class="lumina-feature"><div class="lumina-feature-index">B / 02</div><strong>Source trail</strong><span>Telusuri halaman dan potongan sumber.</span></div>
@@ -1145,13 +1185,22 @@ def render_chat() -> None:
                     for source in message["sources"]:
                         st.markdown(source, unsafe_allow_html=True)
 
-    question = st.chat_input("Tanyakan sesuatu tentang dokumen ini...")
-    if not question:
+    # The widget truncates pasted text. Keep one extra character so the server
+    # can reject an oversized question instead of sending a truncated version.
+    question = st.chat_input(
+        f"Tanyakan isi dokumen (maksimal {MAX_QUESTION_LENGTH} karakter)",
+        max_chars=MAX_QUESTION_LENGTH + 1,
+    )
+    if question is None:
+        return
+    try:
+        question = normalize_question(question)
+    except ValueError:
+        st.warning(f"Masukkan pertanyaan sepanjang 1 hingga {MAX_QUESTION_LENGTH} karakter.")
         return
     if not rate_limit_question():
         return
 
-    st.session_state.messages.append({"role": "user", "content": question})
     with st.chat_message("user"):
         st.markdown(question)
 
@@ -1162,14 +1211,16 @@ def render_chat() -> None:
                 answer_stream, source_documents = stream_question(
                     st.session_state.qa_chain,
                     question,
-                    chat_history=st.session_state.messages[:-1],
+                    chat_history=st.session_state.messages,
                 )
+                source_documents = label_sources(source_documents, meta["filename"])
                 source_stats = document_text_stats(source_documents)
                 sources = format_sources(source_documents)
                 source_lines = format_source_lines(source_documents)
-                answer = str(st.write_stream(answer_stream)).strip()
+                answer = str(st.write_stream(answer_stream) or "").strip()
                 if not answer:
                     answer = "Tidak ditemukan informasi yang relevan di dokumen untuk menjawab pertanyaan ini."
+                    st.markdown(answer)
                 if sources:
                     with st.expander("Sumber jawaban"):
                         for source in sources:
@@ -1186,8 +1237,6 @@ def render_chat() -> None:
                     answer_duration_ms=duration_ms(answer_started_at),
                 )
         except Exception as exc:
-            sources = []
-            source_lines = []
             answer = classify_user_error(exc, "question_answering")
             audit_event(
                 "question_error",
@@ -1196,7 +1245,9 @@ def render_chat() -> None:
                 answer_duration_ms=duration_ms(answer_started_at),
             )
             st.error(answer)
+            return
 
+    st.session_state.messages.append({"role": "user", "content": question})
     st.session_state.messages.append(
         {
             "role": "assistant",
@@ -1256,6 +1307,7 @@ def main() -> None:
 
     render_sidebar()
     render_chat()
+    render_chat_download()
 
 
 if __name__ == "__main__":
