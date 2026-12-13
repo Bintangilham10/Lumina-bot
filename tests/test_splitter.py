@@ -45,6 +45,14 @@ class SplitterTests(unittest.TestCase):
         chunks = split_documents([doc], chunk_size=20, chunk_overlap=0)
         self.assertTrue(len(chunks) >= 2)
 
+    def test_chunk_limit_stops_overlapping_splits_and_applies_across_pages(self) -> None:
+        doc = Document(page_content="a" * 25)
+        with self.assertRaisesRegex(ValueError, "chunks"):
+            split_documents([doc], chunk_size=20, chunk_overlap=19, max_chunks=2)
+        with self.assertRaisesRegex(ValueError, "chunks"):
+            split_documents([doc, doc], chunk_size=30, chunk_overlap=0, max_chunks=1)
+        self.assertEqual(len(split_documents([doc, doc], max_chunks=2)), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
