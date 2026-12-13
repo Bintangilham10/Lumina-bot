@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 
@@ -15,7 +16,8 @@ from utils.sources import format_source_context
 
 
 CHAT_MODEL_ENV_VAR = "GEMINI_CHAT_MODEL"
-DEFAULT_CHAT_MODEL = "gemini-1.5-flash"
+DEFAULT_CHAT_MODEL = "gemini-3.6-flash"
+MAX_QUESTION_LENGTH = 4000
 
 QA_PROMPT = PromptTemplate(
     input_variables=["context", "question"],
@@ -89,7 +91,9 @@ def build_retrieval_query(question: str, chat_history: list[dict] | None = None)
 
     words = {w.strip(".,?!:;()[]{}\"'").lower() for w in question.split()}
     if last_user_msg and (len(words) <= 5 or bool(words & FOLLOW_UP_CUES)):
-        return f"{last_user_msg} {question}"
+        combined = f"{last_user_msg} {question}"
+        if len(combined) <= MAX_QUESTION_LENGTH:
+            return combined
 
     return question
 
@@ -111,6 +115,12 @@ def resolve_chat_model(model: str | None = None) -> str:
     return resolved_model.strip().strip("'\"") or DEFAULT_CHAT_MODEL
 
 
+def supports_temperature(model: str) -> bool:
+    """Gemini 3.6 and newer ignore sampling parameters."""
+    version = re.match(r"(?:models/)?gemini-(\d+)(?:\.(\d+))?", model)
+    return not version or (int(version[1]), int(version[2] or 0)) < (3, 6)
+
+
 def create_llm(
     model: str | None = None,
     temperature: float = 0.2,
@@ -118,7 +128,10 @@ def create_llm(
     """Create the Gemini chat model."""
     if not 0 <= temperature <= 1:
         raise ValueError("temperature must be between 0 and 1.")
-    return ChatGoogleGenerativeAI(model=resolve_chat_model(model), temperature=temperature)
+    resolved = resolve_chat_model(model)
+    if not supports_temperature(resolved):
+        return ChatGoogleGenerativeAI(model=resolved)
+    return ChatGoogleGenerativeAI(model=resolved, temperature=temperature)
 
 
 def create_qa_chain(
@@ -148,7 +161,7 @@ def retrieve_documents(
     chat_history: list[dict] | None = None,
 ) -> list[Document]:
     """Retrieve relevant source documents for a question."""
-    normalized_question = _normalize_question(question)
+    normalized_question = normalize_question(question)
     search_query = build_retrieval_query(normalized_question, chat_history)
     scored_documents = _retrieve_scored_documents(qa_chain, search_query)
     if scored_documents is not None:
@@ -166,7 +179,7 @@ def stream_question(
     chat_history: list[dict] | None = None,
 ) -> tuple[Iterator[str], list[Document]]:
     """Stream an answer while returning the source documents used for context."""
-    question = _normalize_question(question)
+    question = normalize_question(question)
     source_documents = retrieve_documents(qa_chain, question, chat_history=chat_history)
     if not source_documents:
         return iter([_not_found_answer(question)]), source_documents
@@ -193,7 +206,7 @@ def ask_question(
     chat_history: list[dict] | None = None,
 ) -> dict:
     """Ask a question and return the retrieval QA response."""
-    question = _normalize_question(question)
+    question = normalize_question(question)
     source_documents = retrieve_documents(qa_chain, question, chat_history=chat_history)
     if not source_documents:
         return {
@@ -236,18 +249,16 @@ def _chain_llm(qa_chain: DocumentQaChain) -> ChatGoogleGenerativeAI:
         raise ValueError("QA chain does not expose an LLM for streaming.") from exc
 
 
-MAX_QUESTION_LENGTH = 4000
-
-
-def _normalize_question(question: str) -> str:
-    question = question.strip()
-    if not question:
-        raise ValueError("Question cannot be empty.")
+def normalize_question(question: str) -> str:
+    """Validate input before it can enter a conversation or a retrieval query."""
     if len(question) > MAX_QUESTION_LENGTH:
         raise ValueError(
             f"Question is too long ({len(question)} characters). "
             f"Maximum allowed length is {MAX_QUESTION_LENGTH} characters."
         )
+    question = question.strip()
+    if not question:
+        raise ValueError("Question cannot be empty.")
     return question
 
 
