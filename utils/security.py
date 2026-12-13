@@ -26,6 +26,7 @@ DEFAULT_MAX_GLOBAL_AUTH_ATTEMPTS_PER_MINUTE = 30
 RATE_LIMIT_WINDOW_SECONDS = 60
 _global_question_timestamps: list[float] = []
 _global_auth_timestamps: list[float] = []
+_global_index_timestamps: list[float] = []
 _global_rate_limit_lock = Lock()
 _global_auth_lock = Lock()
 
@@ -40,7 +41,7 @@ def verify_password(candidate: str, expected: str) -> bool:
     """Compare passwords using constant-time comparison."""
     if not expected:
         return True
-    return hmac.compare_digest(candidate, expected)
+    return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
 
 
 def int_from_env(name: str, default: int, minimum: int = 0) -> int:
@@ -119,6 +120,16 @@ def check_global_rate_limit(
             window_seconds,
         )
         _global_question_timestamps = timestamps
+        return allowed, retry_after
+
+
+def check_global_index_rate_limit(now: float, max_events: int) -> tuple[bool, int]:
+    """Reserve an indexing slot across sessions in this Streamlit process."""
+    global _global_index_timestamps
+    with _global_rate_limit_lock:
+        allowed, _global_index_timestamps, retry_after = check_rate_limit(
+            _global_index_timestamps, now, max_events
+        )
         return allowed, retry_after
 
 
