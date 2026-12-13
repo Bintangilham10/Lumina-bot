@@ -255,6 +255,10 @@ class ChatbotStreamingTests(unittest.TestCase):
         plain = build_retrieval_query("Apa itu JWT?", None)
         self.assertEqual(plain, "Apa itu JWT?")
 
+    def test_long_history_cannot_overflow_retrieval_query(self) -> None:
+        history = [{"role": "user", "content": "A" * 4000}]
+        self.assertEqual(build_retrieval_query("Mengapa?", history), "Mengapa?")
+
     def test_stream_question_rejects_oversized_question(self) -> None:
         qa_chain = FakeQaChain([], FakeLlm())
         oversized = "a" * 4001

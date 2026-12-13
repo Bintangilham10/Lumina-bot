@@ -115,8 +115,8 @@ class AppFormattingTests(unittest.TestCase):
             chunk_overlap=200,
             retrieval_k=4,
             min_relevance_score=0.0,
-            chat_model="gemini-1.5-flash",
-            embedding_model="text-embedding-004",
+            chat_model="gemini-3.6-flash",
+            embedding_model="gemini-embedding-001",
             temperature=0.2,
             max_file_size_mb=55,
             max_pages=500,
@@ -128,7 +128,7 @@ class AppFormattingTests(unittest.TestCase):
             retrieval_k=8,
             min_relevance_score=0.7,
             chat_model="other-chat",
-            embedding_model="text-embedding-004",
+            embedding_model="gemini-embedding-001",
             temperature=0.9,
             max_file_size_mb=10,
             max_pages=20,
@@ -139,7 +139,7 @@ class AppFormattingTests(unittest.TestCase):
             chunk_overlap=200,
             retrieval_k=4,
             min_relevance_score=0.0,
-            chat_model="gemini-1.5-flash",
+            chat_model="gemini-3.6-flash",
             embedding_model="other-embedding",
             temperature=0.2,
             max_file_size_mb=55,
@@ -158,6 +158,15 @@ class AppFormattingTests(unittest.TestCase):
         self.assertNotEqual(
             document_embedding_cache_key("hash-a", base),
             document_embedding_cache_key("hash-a", changed_embedding),
+        )
+
+        self.assertNotEqual(
+            document_embedding_cache_key("hash-a", base, ".txt"),
+            document_embedding_cache_key("hash-a", base, ".md"),
+        )
+        self.assertEqual(
+            document_embedding_cache_key("hash-a", base, ".md"),
+            document_embedding_cache_key("hash-a", base, "MD"),
         )
 
     def test_auth_attempt_limit_blocks_when_window_is_full(self) -> None:

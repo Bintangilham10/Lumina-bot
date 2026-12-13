@@ -12,10 +12,22 @@ from core.chatbot import (
     create_qa_chain,
     resolve_chat_model,
 )
-from core.embedder import DEFAULT_EMBEDDING_MODEL, resolve_embedding_model
+from core.embedder import DEFAULT_EMBEDDING_MODEL, create_embeddings, resolve_embedding_model
 
 
 class ModelConfigTests(unittest.TestCase):
+    @patch.dict(os.environ, {"GOOGLE_API_KEY": "offline"}, clear=True)
+    def test_default_clients_are_valid_without_a_network_call(self) -> None:
+        self.assertEqual(create_llm().model, "gemini-3.6-flash")
+        self.assertEqual(create_embeddings().model, "gemini-embedding-001")
+
+    @patch("core.chatbot.ChatGoogleGenerativeAI")
+    def test_temperature_only_for_models_with_adjustable_sampling(self, constructor) -> None:
+        create_llm("gemini-3.6-flash", temperature=0.4)
+        constructor.assert_called_with(model="gemini-3.6-flash")
+        create_llm("gemini-3.5-flash-lite", temperature=0.4)
+        constructor.assert_called_with(model="gemini-3.5-flash-lite", temperature=0.4)
+
     def test_chat_model_uses_default_without_override(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(resolve_chat_model(), DEFAULT_CHAT_MODEL)

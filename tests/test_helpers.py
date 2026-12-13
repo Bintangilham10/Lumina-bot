@@ -72,11 +72,14 @@ class HelperTests(unittest.TestCase):
             "gemini-embedding-2",
         )
 
-        self.assertTrue(
-            name.startswith(
-                "lumina-abcdef1234567890-cs1200-co180-gemini"
-            )
-        )
+        self.assertRegex(name, r"^lumina-v\d+-[0-9a-f]{48}$")
+        for digest, size, overlap, model in (
+            ("abcdef1234567890aaaa", 1200, 180, "gemini-embedding-2"),
+            ("abcdef1234567890fedcba", 900, 180, "gemini-embedding-2"),
+            ("abcdef1234567890fedcba", 1200, 100, "gemini-embedding-2"),
+            ("abcdef1234567890fedcba", 1200, 180, "gemini-embedding-001"),
+        ):
+            self.assertNotEqual(name, document_collection_name("doc", digest, size, overlap, model))
         self.assertNotIn("very-long-document-name", name)
 
     def test_document_collection_name_does_not_depend_on_filename(self) -> None:
@@ -166,7 +169,7 @@ class HelperTests(unittest.TestCase):
     def test_load_environment_raises_when_api_key_missing(self) -> None:
         import os
         from unittest.mock import patch as mock_patch
-        with mock_patch.dict(os.environ, {}, clear=True):
+        with mock_patch.dict(os.environ, {}, clear=True), mock_patch("utils.helpers.load_dotenv"):
             with self.assertRaisesRegex(RuntimeError, "GOOGLE_API_KEY"):
                 load_environment()
 

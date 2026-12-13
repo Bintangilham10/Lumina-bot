@@ -12,7 +12,7 @@ from pathlib import Path
 
 from langchain_core.documents import Document
 
-from core.chatbot import ask_question, create_qa_chain
+from core.chatbot import ask_question, create_qa_chain, stream_question
 from core.embedder import create_vector_store
 from core.splitter import split_documents
 from utils.helpers import document_collection_name
@@ -45,9 +45,14 @@ class LiveSmokeTests(unittest.TestCase):
             )
             qa_chain = create_qa_chain(vector_store, k=1, temperature=0)
 
-            response = ask_question(qa_chain, "What is the project codename?")
+            question = "What is the project codename?"
+            response = ask_question(qa_chain, question)
+            stream, sources = stream_question(qa_chain, question)
+            streamed_answer = "".join(stream)
 
         self.assertIn("Aurora", response["result"])
+        self.assertIn("Aurora", streamed_answer)
+        self.assertEqual([doc.page_content for doc in sources], [chunks[0].page_content])
         self.assertEqual(len(response["source_documents"]), 1)
         self.assertEqual(response["source_documents"][0].page_content, chunks[0].page_content)
 

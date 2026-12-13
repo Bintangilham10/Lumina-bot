@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 from pathlib import Path
@@ -15,13 +16,14 @@ SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".epub", ".txt", ".md"}
 DEFAULT_MAX_FILE_SIZE_MB = 55
 DEFAULT_MAX_PAGES = 500
 DEFAULT_MAX_CHUNKS = 1000
+INDEX_SCHEMA_VERSION = 2
 
 
 def load_environment() -> str:
     """Load environment variables and return the Google API key."""
     load_dotenv()
     api_key = os.getenv("GOOGLE_API_KEY", "").strip().strip("'\"")
-    if not api_key:
+    if not api_key or api_key == "your_key_here":
         raise RuntimeError(
             "GOOGLE_API_KEY is not configured. Copy .env.example to .env and add your key."
         )
@@ -60,21 +62,30 @@ def document_collection_name(
     chunk_size: int,
     chunk_overlap: int,
     embedding_model: str | None = None,
+    *,
+    file_type: str = "",
 ) -> str:
     """Build a stable, privacy-safe collection name for document settings.
 
     The filename stem is accepted for backward compatibility but intentionally
     not included in the collection name.
     """
-    return safe_collection_name(
+    inputs = json.dumps(
         [
-            "lumina",
-            document_hash[:16],
-            f"cs{chunk_size}",
-            f"co{chunk_overlap}",
-            embedding_model or "",
+            INDEX_SCHEMA_VERSION,
+            document_hash,
+            file_type.lower().lstrip("."),
+            chunk_size,
+            chunk_overlap,
+            embedding_model,
         ]
     )
+    digest = hashlib.sha256(inputs.encode("utf-8")).hexdigest()
+    return f"lumina-v{INDEX_SCHEMA_VERSION}-{digest[:48]}"
+
+
+class DocumentLimitError(ValueError):
+    """A user-visible size or rate limit, without parser or provider details."""
 
 
 def validate_file_size(file_size_bytes: int, max_file_size_mb: int) -> None:
@@ -85,7 +96,7 @@ def validate_file_size(file_size_bytes: int, max_file_size_mb: int) -> None:
     max_file_size_bytes = max_file_size_mb * 1024 * 1024
     if file_size_bytes > max_file_size_bytes:
         actual_mb = file_size_bytes / (1024 * 1024)
-        raise ValueError(
+        raise DocumentLimitError(
             f"Document size {actual_mb:.1f} MB exceeds the configured "
             f"{max_file_size_mb} MB limit."
         )
@@ -99,12 +110,12 @@ def validate_document_limits(
 ) -> None:
     """Reject documents that are too large to index comfortably."""
     if max_pages > 0 and total_pages > max_pages:
-        raise ValueError(
+        raise DocumentLimitError(
             f"Document has {total_pages} pages/sections, which exceeds the "
             f"configured limit of {max_pages}."
         )
     if max_chunks > 0 and total_chunks > max_chunks:
-        raise ValueError(
+        raise DocumentLimitError(
             f"Document produced {total_chunks} chunks, which exceeds the "
             f"configured limit of {max_chunks}."
         )

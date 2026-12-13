@@ -29,7 +29,10 @@ COPY --from=builder /wheels /wheels
 RUN python -m pip install --no-cache-dir --no-index --find-links=/wheels -r requirements.txt \
     && rm -rf /wheels
 
-COPY --chown=lumina:lumina . .
+COPY --chown=lumina:lumina app.py main.py ./
+COPY --chown=lumina:lumina core/ ./core/
+COPY --chown=lumina:lumina utils/ ./utils/
+COPY --chown=lumina:lumina .streamlit/config.toml ./.streamlit/config.toml
 RUN mkdir -p /app/chroma_db /app/logs \
     && chown -R lumina:lumina /app
 

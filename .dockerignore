@@ -6,7 +6,11 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
-.env
+**/.env
+**/.env.*
+**/.streamlit/secrets.toml
+**/__pycache__/
+**/*.py[cod]
 chroma_db/
 data/*
 !data/.gitkeep

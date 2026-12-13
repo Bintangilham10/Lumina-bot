@@ -210,6 +210,8 @@ class LoaderTests(unittest.TestCase):
             self.assertIn("Isi bab satu.", loaded.documents[0].page_content)
             self.assertEqual(loaded.documents[1].metadata["section"], "Bab 2: Metode")
             self.assertIn("Isi bab dua.", loaded.documents[1].page_content)
+            with self.assertRaisesRegex(ValueError, "pages/sections"):
+                load_document(path, max_pages=1)
 
     def test_load_document_rejects_binary_in_txt(self) -> None:
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp_dir:
@@ -263,6 +265,10 @@ class LoaderTests(unittest.TestCase):
             self.assertEqual(loaded.total_pages, 2)
             self.assertEqual(loaded.documents[0].metadata["section"], "Bab 1: Pendahuluan")
             self.assertEqual(loaded.documents[1].metadata["section"], "Bab 2: Metodologi")
+            with patch("core.loader._build_pdf_page_sections") as toc:
+                with self.assertRaisesRegex(ValueError, "pages/sections"):
+                    load_document(path, max_pages=1)
+                toc.assert_not_called()
 
     def test_load_document_docx_deduplicates_merged_cells(self) -> None:
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp_dir:

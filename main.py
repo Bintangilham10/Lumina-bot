@@ -9,13 +9,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from core.chatbot import ask_question, create_qa_chain
-from core.embedder import (
-    create_vector_store,
-    load_vector_store,
-    resolve_embedding_batch_size,
-    resolve_embedding_model,
-    vector_store_document_count,
-)
+from core.embedder import open_document_index, resolve_embedding_model
 from core.loader import load_document
 from core.splitter import DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE, split_documents
 from utils.helpers import (
@@ -29,7 +23,7 @@ from utils.helpers import (
     validate_document_limits,
     validate_file_size,
 )
-from utils.sources import format_source_lines, normalize_source_snippet
+from utils.sources import format_source_lines, label_sources, normalize_source_snippet
 
 
 SOURCE_SNIPPET_LENGTH = 220
@@ -230,13 +224,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             validate_file_size(input_path.stat().st_size, args.max_file_size_mb)
 
         print("Loading document...")
-        loaded = load_document(document_path)
+        loaded = load_document(document_path, max_pages=args.max_pages)
 
         print("Splitting text into chunks...")
         chunks = split_documents(
             loaded.documents,
             chunk_size=args.chunk_size,
             chunk_overlap=args.chunk_overlap,
+            max_chunks=args.max_chunks,
         )
         validate_document_limits(
             total_pages=loaded.total_pages,
@@ -251,43 +246,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.chunk_size,
             args.chunk_overlap,
             embedding_model,
+            file_type=loaded.file_type,
         )
 
-        vector_store = None
-        if persist_dir is not None and not args.rebuild_index:
-            existing_store = load_vector_store(
-                collection_name=collection_name,
-                persist_directory=persist_dir,
-                embedding_model=embedding_model,
-            )
-            existing_count = vector_store_document_count(existing_store)
-            if existing_count > 0:
-                print(
-                    f"Using existing embeddings for {existing_count} chunks "
-                    f"from '{persist_dir}'."
-                )
-                vector_store = existing_store
-
-        if vector_store is None:
-            if persist_dir is not None and args.rebuild_index:
-                existing_store = load_vector_store(
-                    collection_name=collection_name,
-                    persist_directory=persist_dir,
-                    embedding_model=embedding_model,
-                )
-                if vector_store_document_count(existing_store) > 0:
-                    print("Rebuilding existing vector collection...")
-                    existing_store.delete_collection()
-
-            print(f"Creating embeddings for {len(chunks)} chunks...")
-            batch_size = args.embedding_batch_size or resolve_embedding_batch_size()
-            vector_store = create_vector_store(
-                chunks=chunks,
-                collection_name=collection_name,
-                persist_directory=persist_dir,
-                embedding_model=embedding_model,
-                batch_size=batch_size,
-            )
+        print(f"Preparing index for {len(chunks)} chunks...")
+        vector_store, reused = open_document_index(
+            chunks=chunks,
+            collection_name=collection_name,
+            persist_directory=persist_dir,
+            embedding_model=embedding_model,
+            batch_size=args.embedding_batch_size,
+            rebuild=args.rebuild_index,
+        )
+        if reused:
+            print(f"Using existing embeddings for {len(chunks)} chunks from '{persist_dir}'.")
 
         qa_chain = create_qa_chain(
             vector_store,
@@ -319,7 +291,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             chat_history.append({"role": "assistant", "content": answer_text})
             if not args.hide_sources:
                 sources = format_cli_sources(
-                    response.get("source_documents", []),
+                    label_sources(response.get("source_documents", []), loaded.filename),
                     max_sources=args.retrieval_k,
                 )
                 if sources:
