@@ -9,6 +9,7 @@ from unittest.mock import patch
 from utils.security import (
     active_rate_limit_timestamps,
     check_global_auth_rate_limit,
+    check_global_index_rate_limit,
     check_global_rate_limit,
     check_rate_limit,
     configured_model_options,
@@ -27,6 +28,8 @@ class SecurityHelperTests(unittest.TestCase):
         self.assertTrue(verify_password("secret", "secret"))
         self.assertFalse(verify_password("wrong", "secret"))
         self.assertTrue(verify_password("anything", ""))
+        self.assertTrue(verify_password("kopi☕", "kopi☕"))
+        self.assertFalse(verify_password("kopi☕", "kopi"))
 
     def test_int_from_env_uses_fallback_for_missing_or_invalid_values(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
@@ -115,6 +118,12 @@ class SecurityHelperTests(unittest.TestCase):
 
         self.assertTrue(allowed)
         self.assertEqual(retry_after, 0)
+
+    def test_index_limit_is_shared_and_expires(self) -> None:
+        with patch("utils.security._global_index_timestamps", []):
+            self.assertEqual(check_global_index_rate_limit(1, 1), (True, 0))
+            self.assertEqual(check_global_index_rate_limit(2, 1), (False, 59))
+            self.assertEqual(check_global_index_rate_limit(61, 1), (True, 0))
 
     def test_check_global_auth_rate_limit_blocks_across_sessions(self) -> None:
         with patch("utils.security._global_auth_timestamps", []):
