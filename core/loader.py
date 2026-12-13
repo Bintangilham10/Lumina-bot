@@ -14,7 +14,12 @@ from ebooklib import ITEM_DOCUMENT
 from ebooklib import epub
 from langchain_core.documents import Document
 
-from utils.helpers import clean_text, is_supported_file, supported_extensions_text
+from utils.helpers import (
+    clean_text,
+    is_supported_file,
+    supported_extensions_text,
+    validate_document_limits,
+)
 
 
 MAX_ZIP_ENTRY_COUNT = 2000
@@ -35,8 +40,8 @@ class LoadedDocument:
     documents: list[Document]
 
 
-def load_document(file_path: str | Path) -> LoadedDocument:
-    """Load a PDF, DOCX, or EPUB file into LangChain Document objects."""
+def load_document(file_path: str | Path, *, max_pages: int = 0) -> LoadedDocument:
+    """Load a supported document and enforce the page or section budget while reading."""
     path = Path(file_path).expanduser()
     if not path.exists():
         raise FileNotFoundError(f"Document not found: {path}")
@@ -50,15 +55,15 @@ def load_document(file_path: str | Path) -> LoadedDocument:
     suffix = path.suffix.lower()
     _validate_file_signature(path, suffix)
     if suffix == ".pdf":
-        documents, total_pages = _load_pdf(path)
+        documents, total_pages = _load_pdf(path, max_pages)
     elif suffix == ".docx":
-        documents = _load_docx(path)
+        documents = _load_docx(path, max_pages)
         total_pages = len(documents)
     elif suffix == ".epub":
-        documents = _load_epub(path)
+        documents = _load_epub(path, max_pages)
         total_pages = len(documents)
     elif suffix in {".txt", ".md"}:
-        documents = _load_text(path, suffix)
+        documents = _load_text(path, suffix, max_pages)
         total_pages = len(documents)
     else:
         raise ValueError(
@@ -212,7 +217,7 @@ def _build_pdf_page_sections(pdf: fitz.Document) -> dict[int, str]:
     return page_sections
 
 
-def _load_pdf(path: Path) -> tuple[list[Document], int]:
+def _load_pdf(path: Path, max_pages: int) -> tuple[list[Document], int]:
     documents: list[Document] = []
     metadata = _base_metadata(path, "PDF")
 
@@ -228,6 +233,7 @@ def _load_pdf(path: Path) -> tuple[list[Document], int]:
                 "Buka proteksi dokumen PDF terlebih dahulu."
             )
         total_physical_pages = len(pdf)
+        validate_document_limits(total_physical_pages, 0, max_pages=max_pages)
         page_sections = _build_pdf_page_sections(pdf)
         for index, page in enumerate(pdf, start=1):
             text = clean_text(page.get_text("text"))
@@ -243,7 +249,7 @@ def _load_pdf(path: Path) -> tuple[list[Document], int]:
     return documents, total_physical_pages
 
 
-def _load_docx(path: Path) -> list[Document]:
+def _load_docx(path: Path, max_pages: int) -> list[Document]:
     try:
         document = docx.Document(path)
     except Exception as exc:
@@ -264,6 +270,7 @@ def _load_docx(path: Path) -> list[Document]:
                 if current_parts:
                     section_text = "\n\n".join(current_parts)
                     idx = len(sections) + 1
+                    validate_document_limits(idx, 0, max_pages=max_pages)
                     sections.append(
                         Document(
                             page_content=section_text,
@@ -296,6 +303,7 @@ def _load_docx(path: Path) -> list[Document]:
     if current_parts:
         section_text = "\n\n".join(current_parts)
         idx = len(sections) + 1
+        validate_document_limits(idx, 0, max_pages=max_pages)
         sections.append(
             Document(
                 page_content=section_text,
@@ -306,7 +314,7 @@ def _load_docx(path: Path) -> list[Document]:
     return sections
 
 
-def _load_epub(path: Path) -> list[Document]:
+def _load_epub(path: Path, max_pages: int) -> list[Document]:
     try:
         book = epub.read_epub(str(path))
     except Exception as exc:
@@ -325,6 +333,7 @@ def _load_epub(path: Path) -> list[Document]:
         text = clean_text(soup.get_text(separator="\n"))
         if text:
             index = len(documents) + 1
+            validate_document_limits(index, 0, max_pages=max_pages)
             heading_tag = soup.find(["h1", "h2", "title"])
             heading_text = clean_text(heading_tag.get_text()) if heading_tag else ""
             title = heading_text or item.get_name() or f"Section {index}"
@@ -338,7 +347,7 @@ def _load_epub(path: Path) -> list[Document]:
     return documents
 
 
-def _load_text(path: Path, suffix: str) -> list[Document]:
+def _load_text(path: Path, suffix: str, max_pages: int) -> list[Document]:
     file_type = suffix.lstrip(".").upper()
     metadata = _base_metadata(path, file_type)
     try:
@@ -352,37 +361,27 @@ def _load_text(path: Path, suffix: str) -> list[Document]:
 
     if suffix == ".md" and ("\n#" in text or text.startswith("#")):
         sections: list[Document] = []
-        parts = re.split(r"(?m)^(#{1,3}\s+.+)$", text)
         current_title = "Document"
-        current_body: list[str] = []
+        start = 0
 
-        for part in parts:
-            if re.match(r"^#{1,3}\s+", part):
-                if current_body:
-                    body_text = clean_text("\n".join(current_body))
-                    if body_text:
-                        idx = len(sections) + 1
-                        sections.append(
-                            Document(
-                                page_content=body_text,
-                                metadata={**metadata, "page": idx, "section": current_title},
-                            )
-                        )
-                current_title = clean_text(re.sub(r"^#{1,3}\s+", "", part))
-                current_body = []
-            else:
-                current_body.append(part)
-
-        if current_body:
-            body_text = clean_text("\n".join(current_body))
-            if body_text:
-                idx = len(sections) + 1
-                sections.append(
-                    Document(
-                        page_content=body_text,
-                        metadata={**metadata, "page": idx, "section": current_title},
-                    )
+        def append_section(body: str) -> None:
+            body = clean_text(body)
+            if not body:
+                return
+            idx = len(sections) + 1
+            validate_document_limits(idx, 0, max_pages=max_pages)
+            sections.append(
+                Document(
+                    page_content=body,
+                    metadata={**metadata, "page": idx, "section": current_title},
                 )
+            )
+
+        for heading in re.finditer(r"(?m)^#{1,3}[ \t]+(.+)$", text):
+            append_section(text[start:heading.start()])
+            current_title = clean_text(heading.group(1))
+            start = heading.end()
+        append_section(text[start:])
         if sections:
             return sections
 
